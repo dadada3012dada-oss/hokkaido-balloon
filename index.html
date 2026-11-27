@@ -73,6 +73,7 @@ const KEY = 'AIzaSyDK472aHJcpaaf1ZJdUZ52Csa4SeFk3LPA';
 const GEOID = 32;          // 北海道あたりのジオイド高（標高→楕円体高の差、m）
 const DAILY_LIMIT = 30;    // 1日に飛べる回数（無料枠を守るため）
 const EYE = 1.6;           // カゴの床から目までの高さ
+const PITCH_GROUND = -3, PITCH_AIR = -12; // 目線の角度（地上／上空）
 // 北海道のおおまかな形（この外にはSとGを置けない）
 const HOKKAIDO = [[141.94,45.56],[141.0,45.6],[140.9,45.15],[141.55,44.9],[141.6,44.3],[141.55,43.95],[141.3,43.2],[140.9,43.25],[140.3,43.4],[140.3,42.95],[139.75,42.5],[139.95,41.85],[140.0,41.38],[140.45,41.35],[140.75,41.7],[141.25,41.75],[141.0,42.3],[141.6,42.55],[142.4,42.25],[143.25,41.88],[143.4,42.3],[144.4,42.9],[145.4,43.2],[145.9,43.35],[145.35,44.4],[144.6,44.1],[144.1,44.15],[143.3,44.45],[142.5,45.0],[141.94,45.56]];
 
@@ -286,7 +287,7 @@ function surfaceAt(st, force) {
   try { const h = viewer.scene.sampleHeight(Cesium.Cartographic.fromDegrees(st.lng, st.lat)); if (h !== undefined) surface = h; } catch (e) {}
 }
 function setCamera(st, hd, pitchDeg, roll, snap) {
-  let h = st.h + GEOID + EYE;
+  let h = st.h + GEOID + EYE + ((plan.offS || 0) * (1 - st.s) + (plan.offG || 0) * st.s) * (1 - st.lift);
   if (surface != null) h = Math.max(h, surface + EYE + 0.5 * (1 - st.lift) + 3 * st.lift);
   camH = snap || camH == null ? h : camH + (h - camH) * 0.15;
   viewer.camera.setView({
@@ -314,7 +315,7 @@ function frame() {
   const sec = now / 1000, amp = 0.25 + 0.5 * st.lift;
   const roll = Math.sin(sec * 0.7) * 0.6 * amp, bob = Math.sin(sec * 0.53 + 1) * 0.4 * amp;
   surfaceAt(st);
-  setCamera(st, heading + look.yaw, -12 + look.pitch + bob, roll);
+  setCamera(st, heading + look.yaw, PITCH_GROUND + (PITCH_AIR - PITCH_GROUND) * st.lift + look.pitch + bob, roll);
   $('left').textContent = done ? '' : fmtTime(plan.T - t);
   // 地名
   placeT -= dt;
@@ -335,6 +336,14 @@ async function updatePlace(p) {
   } catch (e) { /* 取れないときは表示しないだけ */ }
 }
 
+// 3D地図の本当の地面（建物の屋根を含む）の高さを、細かいタイルまで読み込んで測る
+function realGround(pts, ms) {
+  const carto = pts.map(p => Cesium.Cartographic.fromDegrees(p.lng, p.lat));
+  return Promise.race([
+    viewer.scene.sampleHeightMostDetailed(carto).then(r => r.map(c => (c && Number.isFinite(c.height)) ? c.height : null)).catch(() => pts.map(() => null)),
+    new Promise(res => setTimeout(() => res(pts.map(() => null)), ms))
+  ]);
+}
 function waitTiles(ms) {
   return new Promise(res => {
     const tiles = viewer.__tiles, done = () => { clearTimeout(to); tiles.allTilesLoaded.removeEventListener(done); res(); };
@@ -363,10 +372,14 @@ $('start').addEventListener('click', async () => {
     heading = deg(Math.atan2(toEN(st0, st1).e, toEN(st0, st1).n));
     look.yaw = look.pitch = 0;
     surface = null; camH = null;
-    setCamera(st0, heading, -12, 0, true);
+    setCamera(st0, heading, PITCH_GROUND, 0, true);
     $('loading').textContent = '景色を読み込んでいます…';
+    const real = await realGround([plan.S, plan.G], 15000);
+    plan.offS = real[0] != null ? real[0] - (plan.ground[0] + GEOID) : 0;
+    plan.offG = real[1] != null ? real[1] - (plan.ground[plan.N] + GEOID) : 0;
+    setCamera(st0, heading, PITCH_GROUND, 0, true);
     await waitTiles(15000);
-    surfaceAt(st0, true); setCamera(st0, heading, -12, 0, true);
+    surfaceAt(st0, true); setCamera(st0, heading, PITCH_GROUND, 0, true);
     $('loading').classList.add('hidden');
     placeAt = null; placeT = 0; last = 0;
     t0 = performance.now(); flying = true;
