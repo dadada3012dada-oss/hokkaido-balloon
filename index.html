@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>北海道 気球の旅</title>
+<link href="https://cdn.jsdelivr.net/npm/cesium@1.135.0/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+<style>
+:root{--ink:#16232d;--card:rgba(255,255,255,.95);--s:#1f8f4e;--g:#d8432f}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;font:15px/1.5 "Hiragino Sans","Meiryo",system-ui,sans-serif;color:var(--ink);background:#cfdbe6}
+.screen{position:fixed;inset:0}
+.hidden{display:none!important}
+
+/* ---- 地図でSとGを置く ---- */
+#map{position:absolute;inset:0}
+#palette{position:absolute;top:14px;left:14px;z-index:5;display:flex;gap:10px;background:var(--card);padding:10px;border-radius:16px;box-shadow:0 4px 16px rgba(0,0,0,.2)}
+.pin{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;color:#fff;font:900 20px/1 system-ui,sans-serif;border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:grab;touch-action:none;user-select:none}
+.pin.s{background:var(--s)}.pin.g{background:var(--g)}
+.pin.used{opacity:.25;cursor:default}
+#ghost{position:fixed;z-index:50;pointer-events:none;transform:translate(-50%,-50%)}
+#go{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);z-index:5;background:var(--card);border-radius:18px;padding:10px 14px;box-shadow:0 6px 24px rgba(0,0,0,.25);display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:94vw}
+#go .dist{font-weight:700;white-space:nowrap}
+#go input{width:4.4em;font:700 18px system-ui,sans-serif;padding:6px 8px;border:1.5px solid #9aa7b2;border-radius:10px;text-align:right}
+#go button{border:0;border-radius:999px;background:var(--g);color:#fff;font:700 17px system-ui,sans-serif;padding:12px 26px;cursor:pointer}
+#go button:focus-visible,#again:focus-visible{outline:3px solid #f0b93a;outline-offset:2px}
+#toast{position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:60;background:var(--card);padding:10px 18px;border-radius:999px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,.2);opacity:0;transition:opacity .3s;pointer-events:none}
+#toast.on{opacity:1}
+
+/* ---- 空の旅 ---- */
+#view{position:absolute;inset:0}
+#place{position:absolute;top:16px;left:18px;z-index:5;color:#fff;font-weight:700;font-size:17px;text-shadow:0 1px 4px rgba(0,0,0,.7);pointer-events:none}
+#left{position:absolute;top:16px;right:18px;z-index:5;color:#fff;font-weight:700;font-size:17px;font-variant-numeric:tabular-nums;text-shadow:0 1px 4px rgba(0,0,0,.7);pointer-events:none}
+#loading{position:absolute;inset:0;z-index:8;display:grid;place-items:center;background:#cfdbe6;font-size:18px;font-weight:700}
+#arrive{position:absolute;inset:0;z-index:8;display:grid;place-items:center;pointer-events:none}
+#arrive .card{pointer-events:auto;background:var(--card);border-radius:22px;padding:22px 30px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+#arrive h2{margin:0 0 4px;font-size:30px}
+#arrive p{margin:0 0 14px;font-size:17px;font-variant-numeric:tabular-nums}
+#again{border:0;border-radius:999px;background:var(--ink);color:#fff;font:700 16px system-ui,sans-serif;padding:11px 24px;cursor:pointer}
+#view .cesium-viewer-bottom{z-index:6}
+</style>
+</head>
+<body>
+
+<div id="pick" class="screen">
+  <div id="map"></div>
+  <div id="palette"><div class="pin s" data-k="S">S</div><div class="pin g" data-k="G">G</div></div>
+  <div id="go" class="hidden">
+    <span class="dist" id="dist"></span>
+    <input id="min" type="number" min="0" max="600" value="3" aria-label="分"> 分
+    <input id="sec" type="number" min="0" max="59" value="0" aria-label="秒"> 秒
+    <button id="start">出発</button>
+  </div>
+</div>
+
+<div id="fly" class="screen hidden">
+  <div id="view"></div>
+  <div id="place"></div>
+  <div id="left"></div>
+  <div id="loading">準備しています…</div>
+  <div id="arrive" class="hidden"><div class="card"><h2>到着</h2><p id="took"></p><button id="again">もう一度</button></div></div>
+</div>
+
+<div id="toast"></div>
+
+<script>window.GSI = window.GSI || {};</script>
+<script src="https://maps.gsi.go.jp/js/muni.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.135.0/Build/Cesium/Cesium.js"></script>
+<script>
+{
+/* ================= 設定 ================= */
+const KEY = 'AIzaSyDK472aHJcpaaf1ZJdUZ52Csa4SeFk3LPA';
+const GEOID = 32;          // 北海道あたりのジオイド高（標高→楕円体高の差、m）
+const DAILY_LIMIT = 30;    // 1日に飛べる回数（無料枠を守るため）
+const EYE = 1.6;           // カゴの床から目までの高さ
+// 北海道のおおまかな形（この外にはSとGを置けない）
+const HOKKAIDO = [[141.94,45.56],[141.0,45.6],[140.9,45.15],[141.55,44.9],[141.6,44.3],[141.55,43.95],[141.3,43.2],[140.9,43.25],[140.3,43.4],[140.3,42.95],[139.75,42.5],[139.95,41.85],[140.0,41.38],[140.45,41.35],[140.75,41.7],[141.25,41.75],[141.0,42.3],[141.6,42.55],[142.4,42.25],[143.25,41.88],[143.4,42.3],[144.4,42.9],[145.4,43.2],[145.9,43.35],[145.35,44.4],[144.6,44.1],[144.1,44.15],[143.3,44.45],[142.5,45.0],[141.94,45.56]];
+
+/* ================= 道具 ================= */
+const $ = id => document.getElementById(id);
+const R = 6371000, rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+function inside(poly, lng, lat) {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > lat) !== (yj > lat) && lng < (xj - xi) * (lat - yi) / (yj - yi) + xi) c = !c;
+  }
+  return c;
+}
+const toEN = (a, b) => ({ e: rad(b.lng - a.lng) * R * Math.cos(rad((a.lat + b.lat) / 2)), n: rad(b.lat - a.lat) * R });
+const dist = (a, b) => { const v = toEN(a, b); return Math.hypot(v.e, v.n); };
+const offsetEN = (p, e, n) => ({ lat: p.lat + deg(n / R), lng: p.lng + deg(e / (R * Math.cos(rad(p.lat)))) });
+const fmtDist = m => m >= 1000 ? (m / 1000).toFixed(m >= 10000 ? 0 : 1) + ' km' : Math.round(m) + ' m';
+const fmtTime = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
+let toastT;
+function toast(t) { $('toast').textContent = t; $('toast').classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => $('toast').classList.remove('on'), 1800); }
+const store = { get(k, d) { try { const v = localStorage.getItem('hb-' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+                set(k, v) { try { localStorage.setItem('hb-' + k, JSON.stringify(v)); } catch (e) {} } };
+
+/* ================= ① 地図でSとGを置く ================= */
+let map, proj, markers = { S: null, G: null }, route = null;
+const saved = store.get('pins', {});
+const savedTime = store.get('time', { min: 3, sec: 0 });
+$('min').value = savedTime.min; $('sec').value = savedTime.sec;
+
+window.initMap = () => {
+  map = new google.maps.Map($('map'), {
+    center: { lat: 43.45, lng: 142.75 }, zoom: 7, mapTypeId: 'roadmap',
+    streetViewControl: false, mapTypeControl: false, fullscreenControl: false, clickableIcons: false,
+    gestureHandling: 'greedy'
+  });
+  const ov = new google.maps.OverlayView();
+  ov.onAdd = () => {}; ov.draw = () => {}; ov.onRemove = () => {};
+  ov.setMap(map); proj = () => ov.getProjection();
+  route = new google.maps.Polyline({ map, strokeColor: '#16232d', strokeOpacity: 0, icons: [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 1, strokeWeight: 3, scale: 3 }, offset: '0', repeat: '14px' }] });
+  ['S', 'G'].forEach(k => { if (saved[k]) setPin(k, saved[k]); });
+};
+
+function pinIcon(k) {
+  return { path: google.maps.SymbolPath.CIRCLE, scale: 15, fillColor: k === 'S' ? '#1f8f4e' : '#d8432f', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 3 };
+}
+function setPin(k, p) {
+  if (!markers[k]) {
+    const m = new google.maps.Marker({ map, position: p, draggable: true, icon: pinIcon(k), label: { text: k, color: '#fff', fontWeight: '900', fontSize: '16px' }, zIndex: 10 });
+    let before = null;
+    m.addListener('dragstart', () => { before = m.getPosition().toJSON(); });
+    m.addListener('dragend', e => {
+      const ev = e.domEvent || {};
+      if (overPalette(ev.clientX, ev.clientY)) return removePin(k);
+      const q = m.getPosition().toJSON();
+      if (!inside(HOKKAIDO, q.lng, q.lat)) { m.setPosition(before); toast('北海道の外です'); return; }
+      update();
+    });
+    markers[k] = m;
+  } else markers[k].setPosition(p);
+  update();
+}
+function removePin(k) { if (markers[k]) { markers[k].setMap(null); markers[k] = null; } update(); }
+function overPalette(x, y) { if (x == null) return false; const r = $('palette').getBoundingClientRect(); return x >= r.left - 10 && x <= r.right + 10 && y >= r.top - 10 && y <= r.bottom + 10; }
+function pins() { return { S: markers.S && markers.S.getPosition().toJSON(), G: markers.G && markers.G.getPosition().toJSON() }; }
+function update() {
+  const p = pins();
+  document.querySelector('.pin.s').classList.toggle('used', !!p.S);
+  document.querySelector('.pin.g').classList.toggle('used', !!p.G);
+  route.setPath(p.S && p.G ? [p.S, p.G] : []);
+  $('go').classList.toggle('hidden', !(p.S && p.G));
+  if (p.S && p.G) $('dist').textContent = fmtDist(dist(p.S, p.G));
+  store.set('pins', p);
+}
+
+// 左上のピンをつかんで、地図に置く
+document.querySelectorAll('#palette .pin').forEach(el => {
+  el.addEventListener('pointerdown', e => {
+    const k = el.dataset.k;
+    if (markers[k] || !map) return;
+    e.preventDefault();
+    const ghost = el.cloneNode(true); ghost.id = 'ghost'; document.body.appendChild(ghost);
+    const move = ev => { ghost.style.left = ev.clientX + 'px'; ghost.style.top = ev.clientY + 'px'; };
+    move(e);
+    const up = ev => {
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); ghost.remove();
+      if (overPalette(ev.clientX, ev.clientY)) return;
+      const r = $('map').getBoundingClientRect();
+      const ll = proj().fromContainerPixelToLatLng(new google.maps.Point(ev.clientX - r.left, ev.clientY - r.top));
+      if (!ll) return;
+      if (!inside(HOKKAIDO, ll.lng(), ll.lat())) return toast('北海道の外です');
+      setPin(k, ll.toJSON());
+    };
+    addEventListener('pointermove', move); addEventListener('pointerup', up);
+  });
+});
+['min', 'sec'].forEach(id => $(id).addEventListener('input', () => store.set('time', { min: +$('min').value || 0, sec: +$('sec').value || 0 })));
+
+const gm = document.createElement('script');
+gm.src = `https://maps.googleapis.com/maps/api/js?key=${KEY}&language=ja&region=JP&callback=initMap&loading=async`;
+gm.async = true; document.head.appendChild(gm);
+
+/* ================= 地面の標高（国土地理院 標高タイル） ================= */
+const demCache = new Map();
+function demTile(z, x, y) {
+  const key = z + '/' + x + '/' + y;
+  if (!demCache.has(key)) demCache.set(key, new Promise(res => {
+    const img = new Image(); img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const c = document.createElement('canvas'); c.width = c.height = 256;
+      const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, 256, 256).data, h = new Float32Array(65536);
+      for (let i = 0; i < 65536; i++) {
+        const v = d[i * 4] * 65536 + d[i * 4 + 1] * 256 + d[i * 4 + 2];
+        h[i] = v === 8388608 ? 0 : (v < 8388608 ? v : v - 16777216) * 0.01;
+      }
+      res(h);
+    };
+    img.onerror = () => res(null); // 海の上など、タイルがない場所は標高0
+    img.src = `https://cyberjapandata.gsi.go.jp/xyz/dem_png/${key}.png`;
+  }));
+  return demCache.get(key);
+}
+function tileXY(lat, lng, z) {
+  const n = 2 ** z, x = (lng + 180) / 360 * n, s = Math.sin(rad(lat));
+  const y = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n;
+  return { tx: Math.floor(x), ty: Math.floor(y), px: Math.min(255, Math.floor((x % 1) * 256)), py: Math.min(255, Math.floor((y % 1) * 256)) };
+}
+async function elevations(points, z) {
+  const t = points.map(p => tileXY(p.lat, p.lng, z));
+  const keys = [...new Set(t.map(q => q.tx + ',' + q.ty))];
+  for (let i = 0; i < keys.length; i += 8) await Promise.all(keys.slice(i, i + 8).map(k => { const [x, y] = k.split(','); return demTile(z, x, y); }));
+  const out = [];
+  for (const q of t) { const h = await demTile(z, q.tx, q.ty); out.push(h ? Math.max(0, h[q.py * 256 + q.px]) : 0); }
+  return out;
+}
+
+/* ================= ② 飛行の計画 ================= */
+// 速さが速いほど自動で高く飛ぶ（ゆっくりなら地上100m前後）
+const cruiseFor = v => clamp(100 * Math.pow(Math.max(v, 1) / 20, 0.8), 100, 8000);
+
+async function makePlan(S, G, T) {
+  const D = dist(S, G), v = D / T, cruise = cruiseFor(v);
+  const N = clamp(Math.round(D / 40), 200, 3000);
+  const z = D < 30000 ? 14 : D < 150000 ? 12 : 11;
+  const base = Array.from({ length: N + 1 }, (_, i) => ({ lat: S.lat + (G.lat - S.lat) * i / N, lng: S.lng + (G.lng - S.lng) * i / N }));
+  const ground = await elevations(base, z);
+  // 山は早めに上り、ゆるやかに下りる：先の地面を見越した「なだらかな地面」をつくる
+  const step = D / N, w = Math.max(1, Math.ceil(Math.max(1500, cruise * 6) / step));
+  const maxed = ground.map((_, i) => { let m = 0; for (let j = Math.max(0, i - w); j <= Math.min(N, i + w); j++) m = Math.max(m, ground[j]); return m; });
+  const env = maxed.map((_, i) => { let s = 0, c = 0; for (let j = Math.max(0, i - w); j <= Math.min(N, i + w); j++) { s += maxed[j]; c++; } return Math.max(s / c, ground[i]); });
+  const ramp = clamp(45 / T, 0.04, 0.15); // 離陸・着陸にかける割合
+  // 横ゆれ：風で道すじが少しふくらむ（最後は必ずゴールへ）
+  const sway = Math.min(150, D * 0.01), ph = Math.random() * 6.28;
+  const dirEN = toEN(S, G), L = Math.hypot(dirEN.e, dirEN.n), perp = { e: -dirEN.n / L, n: dirEN.e / L };
+  return { S, G, T, D, cruise, N, ground, env, ramp, sway, ph, perp };
+}
+function sOf(plan, t) {            // 時間 → 道のりの割合（ゆっくり動き出して、ゆっくり止まる）
+  const x = clamp(t / plan.T, 0, 1), A = plan.ramp, Dd = 1 - A;
+  return x < A ? x * x / (2 * A * Dd) : x > Dd ? 1 - (1 - x) * (1 - x) / (2 * A * Dd) : (x - A / 2) / Dd;
+}
+function sample(arr, s) { const f = clamp(s, 0, 1) * (arr.length - 1), i = Math.floor(f), k = f - i; return arr[i] + ((arr[Math.min(arr.length - 1, i + 1)] - arr[i]) * k); }
+function stateAt(plan, t) {
+  const s = sOf(plan, t), x = clamp(t / plan.T, 0, 1);
+  const lift = smooth(x / plan.ramp) * smooth((1 - x) / plan.ramp);   // 0=地上、1=巡航
+  const lat = plan.S.lat + (plan.G.lat - plan.S.lat) * s, lng = plan.S.lng + (plan.G.lng - plan.S.lng) * s;
+  const off = plan.sway * Math.sin(Math.PI * s) * Math.sin(2 * Math.PI * 1.5 * s + plan.ph);
+  const p = offsetEN({ lat, lng }, plan.perp.e * off, plan.perp.n * off);
+  const g = sample(plan.ground, s), e = sample(plan.env, s);
+  const h = g + (e - g) * lift + plan.cruise * lift;   // 標高（海抜）
+  return { ...p, h, s, lift };
+}
+
+/* ================= ③ 3Dの景色（Google フォトリアル3D） ================= */
+let viewer = null, plan = null, t0 = 0, flying = false;
+const look = { yaw: 0, pitch: 0, drag: null, idle: 0 };
+let heading = 0;
+
+async function ensureViewer() {
+  if (viewer) return;
+  viewer = new Cesium.Viewer('view', {
+    globe: false, baseLayerPicker: false, geocoder: false, homeButton: false, sceneModePicker: false,
+    navigationHelpButton: false, animation: false, timeline: false, fullscreenButton: false,
+    infoBox: false, selectionIndicator: false, requestRenderMode: false
+  });
+  viewer.scene.skyAtmosphere.show = true;
+  viewer.scene.screenSpaceCameraController.enableInputs = false;
+  viewer.camera.frustum.near = 0.5;
+  const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 10 });
+  viewer.scene.primitives.add(tiles);
+  viewer.__tiles = tiles;
+  viewer.scene.preRender.addEventListener(frame);
+  // 見回す：ドラッグで向きを変え、手を離して少しすると進む方向へゆっくり戻る
+  const c = viewer.canvas;
+  c.addEventListener('pointerdown', e => { look.drag = { x: e.clientX, y: e.clientY, yaw: look.yaw, pitch: look.pitch }; c.setPointerCapture(e.pointerId); });
+  c.addEventListener('pointermove', e => {
+    if (!look.drag) return;
+    look.yaw = look.drag.yaw - (e.clientX - look.drag.x) * 0.25;
+    look.pitch = clamp(look.drag.pitch + (e.clientY - look.drag.y) * 0.2, -75, 30);
+  });
+  ['pointerup', 'pointercancel'].forEach(n => c.addEventListener(n, () => { look.drag = null; look.idle = performance.now(); }));
+}
+
+function setCamera(st, hd, pitchDeg, roll) {
+  viewer.camera.setView({
+    destination: Cesium.Cartesian3.fromDegrees(st.lng, st.lat, st.h + GEOID + EYE),
+    orientation: { heading: rad(hd), pitch: rad(pitchDeg), roll: rad(roll) }
+  });
+}
+
+let last = 0, placeAt = null, placeT = 0;
+function frame() {
+  if (!flying || !plan) return;
+  const now = performance.now(), dt = Math.min(0.1, (now - (last || now)) / 1000); last = now;
+  const t = (now - t0) / 1000, done = t >= plan.T;
+  const st = stateAt(plan, Math.min(t, plan.T));
+  // 進む方向（少し先の位置から）
+  const ahead = stateAt(plan, Math.min(plan.T, t + Math.max(0.5, plan.T * 0.01)));
+  const v = toEN(st, ahead);
+  if (Math.hypot(v.e, v.n) > 0.5) {
+    const want = deg(Math.atan2(v.e, v.n));
+    const d = ((want - heading + 540) % 360) - 180;
+    heading += d * Math.min(1, dt * 1.5);
+  }
+  if (!look.drag && now - look.idle > 2500) { const k = Math.exp(-dt * 1.2); look.yaw *= k; look.pitch *= k; }
+  // カゴのゆらゆら（ごく小さく）
+  const sec = now / 1000, amp = 0.25 + 0.5 * st.lift;
+  const roll = Math.sin(sec * 0.7) * 0.6 * amp, bob = Math.sin(sec * 0.53 + 1) * 0.4 * amp;
+  setCamera(st, heading + look.yaw, -12 + look.pitch + bob, roll);
+  $('left').textContent = done ? '' : fmtTime(plan.T - t);
+  // 地名
+  placeT -= dt;
+  if (placeT <= 0) { placeT = 3; if (!placeAt || dist(placeAt, st) > 60) { placeAt = { lat: st.lat, lng: st.lng }; updatePlace(st); } }
+  if (done) { flying = false; arrive(t); }
+}
+
+async function updatePlace(p) {
+  try {
+    const r = await fetch(`https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress?lat=${p.lat.toFixed(5)}&lon=${p.lng.toFixed(5)}`);
+    const j = await r.json(), res = j && j.results;
+    if (!res) { $('place').textContent = ''; return; }
+    const code = String(res.muniCd).padStart(5, '0');
+    const muni = window.GSI && GSI.MUNI_ARRAY && GSI.MUNI_ARRAY[code] ? GSI.MUNI_ARRAY[code].split(',')[3] : '';
+    const town = res.lv01Nm && res.lv01Nm !== '－' ? res.lv01Nm : '';
+    $('place').textContent = (muni + ' ' + town).trim();
+  } catch (e) { /* 取れないときは表示しないだけ */ }
+}
+
+function waitTiles(ms) {
+  return new Promise(res => {
+    const tiles = viewer.__tiles, done = () => { clearTimeout(to); tiles.allTilesLoaded.removeEventListener(done); res(); };
+    const to = setTimeout(done, ms);
+    tiles.allTilesLoaded.addEventListener(done);
+  });
+}
+
+/* ================= 出発 → 到着 ================= */
+$('start').addEventListener('click', async () => {
+  const p = pins(), T = (+$('min').value || 0) * 60 + (+$('sec').value || 0);
+  if (!p.S || !p.G) return;
+  if (T < 5) return toast('5秒以上にしてください');
+  if (dist(p.S, p.G) < 30) return toast('SとGが近すぎます');
+  const today = new Date().toISOString().slice(0, 10), cnt = store.get('count', {});
+  if ((cnt[today] || 0) >= DAILY_LIMIT) return toast(`今日はもう${DAILY_LIMIT}回飛びました（無料枠を守るため）`);
+  cnt[today] = (cnt[today] || 0) + 1; store.set('count', { [today]: cnt[today] });
+
+  $('pick').classList.add('hidden'); $('fly').classList.remove('hidden');
+  $('arrive').classList.add('hidden'); $('loading').classList.remove('hidden'); $('loading').textContent = '準備しています…';
+  $('place').textContent = ''; $('left').textContent = '';
+  try {
+    plan = await makePlan(p.S, p.G, T);
+    await ensureViewer();
+    const st0 = stateAt(plan, 0), st1 = stateAt(plan, plan.T * 0.02);
+    heading = deg(Math.atan2(toEN(st0, st1).e, toEN(st0, st1).n));
+    look.yaw = look.pitch = 0;
+    setCamera(st0, heading, -12, 0);
+    $('loading').textContent = '景色を読み込んでいます…';
+    await waitTiles(15000);
+    $('loading').classList.add('hidden');
+    placeAt = null; placeT = 0; last = 0;
+    t0 = performance.now(); flying = true;
+  } catch (e) {
+    $('loading').textContent = '読み込めませんでした：' + (e && e.message ? e.message : e);
+  }
+});
+
+function arrive(t) {
+  $('took').textContent = '所要時間 ' + fmtTime(t);
+  $('arrive').classList.remove('hidden');
+}
+$('again').addEventListener('click', () => {
+  $('fly').classList.add('hidden'); $('pick').classList.remove('hidden');
+});
+}
+</script>
+</body>
+</html>
+                                                                                                                                                                                                                                                                                                                       
