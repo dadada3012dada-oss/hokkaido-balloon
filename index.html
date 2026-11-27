@@ -263,7 +263,7 @@ async function ensureViewer() {
   viewer.scene.skyAtmosphere.show = true;
   viewer.scene.screenSpaceCameraController.enableInputs = false;
   viewer.camera.frustum.near = 0.5;
-  const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 10 });
+  const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 16, cullRequestsWhileMoving: false, preloadWhenHidden: true, dynamicScreenSpaceError: true, foveatedScreenSpaceError: true });
   viewer.scene.primitives.add(tiles);
   viewer.__tiles = tiles;
   viewer.scene.preRender.addEventListener(frame);
@@ -278,9 +278,19 @@ async function ensureViewer() {
   ['pointerup', 'pointercancel'].forEach(n => c.addEventListener(n, () => { look.drag = null; look.idle = performance.now(); }));
 }
 
-function setCamera(st, hd, pitchDeg, roll) {
+let surface = null, surfT = 0, camH = null;   // 3D地図の表面の高さ（楕円体高）
+function surfaceAt(st, force) {
+  surfT -= 1;
+  if (!force && surfT > 0) return;
+  surfT = 6;
+  try { const h = viewer.scene.sampleHeight(Cesium.Cartographic.fromDegrees(st.lng, st.lat)); if (h !== undefined) surface = h; } catch (e) {}
+}
+function setCamera(st, hd, pitchDeg, roll, snap) {
+  let h = st.h + GEOID + EYE;
+  if (surface != null) h = Math.max(h, surface + EYE + 0.5 * (1 - st.lift) + 3 * st.lift);
+  camH = snap || camH == null ? h : camH + (h - camH) * 0.15;
   viewer.camera.setView({
-    destination: Cesium.Cartesian3.fromDegrees(st.lng, st.lat, st.h + GEOID + EYE),
+    destination: Cesium.Cartesian3.fromDegrees(st.lng, st.lat, camH),
     orientation: { heading: rad(hd), pitch: rad(pitchDeg), roll: rad(roll) }
   });
 }
@@ -303,6 +313,7 @@ function frame() {
   // カゴのゆらゆら（ごく小さく）
   const sec = now / 1000, amp = 0.25 + 0.5 * st.lift;
   const roll = Math.sin(sec * 0.7) * 0.6 * amp, bob = Math.sin(sec * 0.53 + 1) * 0.4 * amp;
+  surfaceAt(st);
   setCamera(st, heading + look.yaw, -12 + look.pitch + bob, roll);
   $('left').textContent = done ? '' : fmtTime(plan.T - t);
   // 地名
@@ -316,9 +327,10 @@ async function updatePlace(p) {
     const r = await fetch(`https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress?lat=${p.lat.toFixed(5)}&lon=${p.lng.toFixed(5)}`);
     const j = await r.json(), res = j && j.results;
     if (!res) { $('place').textContent = ''; return; }
-    const code = String(res.muniCd).padStart(5, '0');
-    const muni = window.GSI && GSI.MUNI_ARRAY && GSI.MUNI_ARRAY[code] ? GSI.MUNI_ARRAY[code].split(',')[3] : '';
-    const town = res.lv01Nm && res.lv01Nm !== '－' ? res.lv01Nm : '';
+    const M = (window.GSI && GSI.MUNI_ARRAY) || {}, raw = String(res.muniCd);
+    const hit = M[raw] || M[raw.padStart(5, '0')] || M[String(parseInt(raw, 10))];
+    const muni = hit ? hit.split(',')[3] : '';
+    const town = res.lv01Nm && !/^[－\-ー]$/.test(res.lv01Nm) ? res.lv01Nm : '';
     $('place').textContent = (muni + ' ' + town).trim();
   } catch (e) { /* 取れないときは表示しないだけ */ }
 }
@@ -350,9 +362,11 @@ $('start').addEventListener('click', async () => {
     const st0 = stateAt(plan, 0), st1 = stateAt(plan, plan.T * 0.02);
     heading = deg(Math.atan2(toEN(st0, st1).e, toEN(st0, st1).n));
     look.yaw = look.pitch = 0;
-    setCamera(st0, heading, -12, 0);
+    surface = null; camH = null;
+    setCamera(st0, heading, -12, 0, true);
     $('loading').textContent = '景色を読み込んでいます…';
     await waitTiles(15000);
+    surfaceAt(st0, true); setCamera(st0, heading, -12, 0, true);
     $('loading').classList.add('hidden');
     placeAt = null; placeT = 0; last = 0;
     t0 = performance.now(); flying = true;
@@ -372,4 +386,3 @@ $('again').addEventListener('click', () => {
 </script>
 </body>
 </html>
-                                                                                                                                                                                                                                                                                                                       
