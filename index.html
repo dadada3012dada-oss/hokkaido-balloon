@@ -31,6 +31,8 @@ html,body{margin:0;height:100%;overflow:hidden;font:15px/1.5 "Hiragino Sans","Me
 #view{position:absolute;inset:0}
 #place{position:absolute;top:16px;left:18px;z-index:5;color:#fff;font-weight:700;font-size:17px;text-shadow:0 1px 4px rgba(0,0,0,.7);pointer-events:none}
 #left{position:absolute;top:16px;right:18px;z-index:5;color:#fff;font-weight:700;font-size:17px;font-variant-numeric:tabular-nums;text-shadow:0 1px 4px rgba(0,0,0,.7);pointer-events:none}
+#snd{position:absolute;top:44px;right:12px;z-index:6;border:0;background:rgba(0,0,0,.25);color:#fff;font-size:16px;width:36px;height:36px;border-radius:50%;cursor:pointer}
+#snd:focus-visible{outline:3px solid #f0b93a}
 #loading{position:absolute;inset:0;z-index:8;display:grid;place-items:center;background:#cfdbe6;font-size:18px;font-weight:700}
 #arrive{position:absolute;inset:0;z-index:8;display:grid;place-items:center;pointer-events:none}
 #arrive .card{pointer-events:auto;background:var(--card);border-radius:22px;padding:22px 30px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.3)}
@@ -57,6 +59,7 @@ html,body{margin:0;height:100%;overflow:hidden;font:15px/1.5 "Hiragino Sans","Me
   <div id="view"></div>
   <div id="place"></div>
   <div id="left"></div>
+  <button id="snd" aria-label="音のオン・オフ">🔊</button>
   <div id="loading">準備しています…</div>
   <div id="arrive" class="hidden"><div class="card"><h2>到着</h2><p id="took"></p><button id="again">もう一度</button></div></div>
 </div>
@@ -264,6 +267,7 @@ async function ensureViewer() {
   viewer.scene.skyAtmosphere.show = true;
   viewer.scene.screenSpaceCameraController.enableInputs = false;
   viewer.camera.frustum.near = 0.5;
+  if (viewer.scene.moon) viewer.scene.moon.show = false;   // 空の黒い点（月）を消す
   const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 16, cullRequestsWhileMoving: false, preloadWhenHidden: true, dynamicScreenSpaceError: true, foveatedScreenSpaceError: true });
   viewer.scene.primitives.add(tiles);
   viewer.__tiles = tiles;
@@ -301,15 +305,22 @@ function frame() {
   if (!flying || !plan) return;
   const now = performance.now(), dt = Math.min(0.1, (now - (last || now)) / 1000); last = now;
   const t = (now - t0) / 1000, done = t >= plan.T;
-  const st = stateAt(plan, Math.min(t, plan.T));
+  const st0 = stateAt(plan, Math.min(t, plan.T));
   // 進む方向（少し先の位置から）
   const ahead = stateAt(plan, Math.min(plan.T, t + Math.max(0.5, plan.T * 0.01)));
-  const v = toEN(st, ahead);
+  const v = toEN(st0, ahead);
   if (Math.hypot(v.e, v.n) > 0.5) {
     const want = deg(Math.atan2(v.e, v.n));
     const d = ((want - heading + 540) % 360) - 180;
     heading += d * Math.min(1, dt * 1.5);
   }
+  // ビルを横によける：進む先にビルがあれば、左右の空いている側へゆるやかにずれる（時間は変わらない）
+  avoidStep(st0, now, dt);
+  const rh = rad(heading), st = { ...offsetEN(st0, Math.cos(rh) * avoid.off, -Math.sin(rh) * avoid.off), h: st0.h, s: st0.s, lift: st0.lift };
+  // 地上近くは細かく、上空では軽く
+  const sse = st.lift < 0.35 ? 6 : 16;
+  if (viewer.__tiles.maximumScreenSpaceError !== sse) viewer.__tiles.maximumScreenSpaceError = sse;
+  sound.update(st, t, plan, done);
   if (!look.drag && now - look.idle > 2500) { const k = Math.exp(-dt * 1.2); look.yaw *= k; look.pitch *= k; }
   // カゴのゆらゆら（ごく小さく）
   const sec = now / 1000, amp = 0.25 + 0.5 * st.lift;
@@ -320,8 +331,80 @@ function frame() {
   // 地名
   placeT -= dt;
   if (placeT <= 0) { placeT = 3; if (!placeAt || dist(placeAt, st) > 60) { placeAt = { lat: st.lat, lng: st.lng }; updatePlace(st); } }
-  if (done) { flying = false; arrive(t); }
+  if (done) { flying = false; sound.stop(); arrive(t); }
 }
+
+/* ================= ビルを横によける ================= */
+const avoid = { off: 0, target: 0, hold: 0, next: 0 };
+function surfAhead(st, d, lat) {   // 進む方向に d m 先、横に lat m ずらした地点の3D地図の表面の高さ
+  const rh = rad(heading), fe = Math.sin(rh), fn = Math.cos(rh), re = Math.cos(rh), rn = -Math.sin(rh);
+  const p = offsetEN(st, fe * d + re * lat, fn * d + rn * lat);
+  try { return viewer.scene.sampleHeight(Cesium.Cartographic.fromDegrees(p.lng, p.lat)); } catch (e) { return undefined; }
+}
+function blocked(st, lat, ds) {
+  if (camH == null) return false;
+  for (const d of ds) { const h = surfAhead(st, d, lat); if (h !== undefined && h > camH - 15) return true; }
+  return false;
+}
+function avoidStep(st, now, dt) {
+  avoid.off += (avoid.target - avoid.off) * Math.min(1, dt * 0.5);
+  if (now < avoid.next) return;
+  avoid.next = now + 400;
+  if (st.lift < 0.5 || plan.cruise > 600) { if (st.lift < 0.5) avoid.target = 0; return; }
+  const DS = [80, 160, 240, 330, 420];
+  if (blocked(st, avoid.off, DS)) {
+    for (const c of [70, -70, 140, -140, 210, -210]) {
+      const cand = clamp(avoid.off + c, -260, 260);
+      if (!blocked(st, cand, [120, 240, 360])) { avoid.target = cand; avoid.hold = now + 5000; return; }
+    }
+    return; // どちらもふさがっている：地面より下には潜らない仕組みで上を越える
+  }
+  if (avoid.target !== 0 && now > avoid.hold && !blocked(st, 0, DS)) avoid.target = 0;   // 通り過ぎたら元の道すじへ
+}
+
+/* ================= 音（風とバーナー） ================= */
+// ブラウザの中で作る音：風は「サーッ」という音、バーナーは時々「ゴォーッ」
+const sound = (() => {
+  let ctx = null, master, wind, windF, windG, burn, burnG, nextBurn = 0, burnEnd = 0;
+  let muted = store.get('mute', false);
+  const btn = () => { $('snd').textContent = muted ? '🔇' : '🔊'; };
+  function noise(sec, brown) {
+    const b = ctx.createBuffer(1, ctx.sampleRate * sec, ctx.sampleRate), d = b.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < d.length; i++) { const w = Math.random() * 2 - 1; if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w; }
+    const s = ctx.createBufferSource(); s.buffer = b; s.loop = true; return s;
+  }
+  function start() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      master = ctx.createGain(); master.connect(ctx.destination);
+      wind = noise(4); windF = ctx.createBiquadFilter(); windF.type = 'bandpass'; windF.Q.value = 0.6;
+      windG = ctx.createGain(); windG.gain.value = 0;
+      wind.connect(windF); windF.connect(windG); windG.connect(master); wind.start();
+      burn = noise(3, true); const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 700;
+      burnG = ctx.createGain(); burnG.gain.value = 0;
+      burn.connect(lp); lp.connect(burnG); burnG.connect(master); burn.start();
+    }
+    ctx.resume(); master.gain.value = muted ? 0 : 1; nextBurn = 0; burnEnd = 0;
+  }
+  function update(st, t, plan, done) {
+    if (!ctx) return;
+    const now = ctx.currentTime, v = plan.D / plan.T;
+    // 風：速いほど強く高い音、地上ではほぼ無音
+    const w = done ? 0 : st.lift * clamp(0.025 + Math.log10(1 + v) * 0.03, 0, 0.14) * (0.8 + 0.2 * Math.sin(t * 0.7) * Math.sin(t * 0.23));
+    windG.gain.setTargetAtTime(w, now, 0.4);
+    windF.frequency.setTargetAtTime(350 + Math.min(1600, v * 2), now, 1);
+    // バーナー：離陸で上がるあいだと、空の上で時々
+    const x = t / plan.T, climbing = x < plan.ramp && !done;
+    if (!climbing && !done && st.lift > 0.9 && t > nextBurn) { burnEnd = t + 2.5 + Math.random() * 2.5; nextBurn = t + 20 + Math.random() * 25; }
+    const on = climbing || (t < burnEnd && !done);
+    burnG.gain.setTargetAtTime(on ? 0.5 : 0, now, on ? 0.08 : 0.25);
+  }
+  function stop() { if (!ctx) return; windG.gain.setTargetAtTime(0, ctx.currentTime, 0.8); burnG.gain.setTargetAtTime(0, ctx.currentTime, 0.3); }
+  btn();
+  $('snd').addEventListener('click', () => { muted = !muted; store.set('mute', muted); btn(); if (master) master.gain.value = muted ? 0 : 1; });
+  return { start, update, stop };
+})();
 
 async function updatePlace(p) {
   try {
@@ -356,6 +439,7 @@ function waitTiles(ms) {
 $('start').addEventListener('click', async () => {
   const p = pins(), T = (+$('min').value || 0) * 60 + (+$('sec').value || 0);
   if (!p.S || !p.G) return;
+  try { sound.start(); } catch (e) {}
   if (T < 5) return toast('5秒以上にしてください');
   if (dist(p.S, p.G) < 30) return toast('SとGが近すぎます');
   const today = new Date().toISOString().slice(0, 10), cnt = store.get('count', {});
@@ -382,6 +466,7 @@ $('start').addEventListener('click', async () => {
     surfaceAt(st0, true); setCamera(st0, heading, PITCH_GROUND, 0, true);
     $('loading').classList.add('hidden');
     placeAt = null; placeT = 0; last = 0;
+    avoid.off = avoid.target = 0; avoid.next = 0;
     t0 = performance.now(); flying = true;
   } catch (e) {
     $('loading').textContent = '読み込めませんでした：' + (e && e.message ? e.message : e);
@@ -393,6 +478,7 @@ function arrive(t) {
   $('arrive').classList.remove('hidden');
 }
 $('again').addEventListener('click', () => {
+  sound.stop();
   $('fly').classList.add('hidden'); $('pick').classList.remove('hidden');
 });
 }
