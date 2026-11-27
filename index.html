@@ -271,6 +271,7 @@ async function ensureViewer() {
   const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 16, cullRequestsWhileMoving: false, preloadWhenHidden: true, dynamicScreenSpaceError: true, foveatedScreenSpaceError: true });
   viewer.scene.primitives.add(tiles);
   viewer.__tiles = tiles;
+  window.__hb = { viewer, avoid, get plan() { return plan; } };   // 確認用
   viewer.scene.preRender.addEventListener(frame);
   // 見回す：ドラッグで向きを変え、手を離して少しすると進む方向へゆっくり戻る
   const c = viewer.canvas;
@@ -318,7 +319,7 @@ function frame() {
   avoidStep(st0, now, dt);
   const rh = rad(heading), st = { ...offsetEN(st0, Math.cos(rh) * avoid.off, -Math.sin(rh) * avoid.off), h: st0.h, s: st0.s, lift: st0.lift };
   // 地上近くは細かく、上空では軽く
-  const sse = st.lift < 0.35 ? 6 : 16;
+  const sse = window.__sse || (st.lift < 0.35 ? 6 : 16);
   if (viewer.__tiles.maximumScreenSpaceError !== sse) viewer.__tiles.maximumScreenSpaceError = sse;
   sound.update(st, t, plan, done);
   if (!look.drag && now - look.idle > 2500) { const k = Math.exp(-dt * 1.2); look.yaw *= k; look.pitch *= k; }
@@ -348,7 +349,7 @@ function blocked(st, lat, ds) {
 }
 function avoidStep(st, now, dt) {
   avoid.off += (avoid.target - avoid.off) * Math.min(1, dt * 0.5);
-  if (now < avoid.next) return;
+  if (now < avoid.next || window.__noAvoid) return;
   avoid.next = now + 400;
   if (st.lift < 0.5 || plan.cruise > 600) { if (st.lift < 0.5) avoid.target = 0; return; }
   const DS = [80, 160, 240, 330, 420];
