@@ -267,8 +267,9 @@ async function ensureViewer() {
   viewer.scene.skyAtmosphere.show = true;
   viewer.scene.screenSpaceCameraController.enableInputs = false;
   viewer.camera.frustum.near = 0.5;
+  viewer.resolutionScale = Math.min(1, 1600 / Math.max(innerWidth, 1));   // 画面が大きいときは描く細かさを少し落とす
   if (viewer.scene.moon) viewer.scene.moon.show = false;   // 空の黒い点（月）を消す
-  const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 16, cullRequestsWhileMoving: false, preloadWhenHidden: true, dynamicScreenSpaceError: true, foveatedScreenSpaceError: true });
+  const tiles = await Cesium.createGooglePhotorealistic3DTileset({ key: KEY, onlyUsingWithGoogleGeocoder: true }, { maximumScreenSpaceError: 24, cullRequestsWhileMoving: true, cullRequestsWhileMovingMultiplier: 30, dynamicScreenSpaceError: true, foveatedScreenSpaceError: true, maximumCacheOverflowBytes: 256 * 1024 * 1024 });
   viewer.scene.primitives.add(tiles);
   viewer.__tiles = tiles;
   window.__hb = { viewer, avoid, get plan() { return plan; } };   // 確認用
@@ -319,7 +320,7 @@ function frame() {
   avoidStep(st0, now, dt);
   const rh = rad(heading), st = { ...offsetEN(st0, Math.cos(rh) * avoid.off, -Math.sin(rh) * avoid.off), h: st0.h, s: st0.s, lift: st0.lift };
   // 地上近くは細かく、上空では軽く
-  const sse = window.__sse || (st.lift < 0.35 ? 6 : 16);
+  const sse = window.__sse || (st.lift < 0.35 ? 16 : 24);   // ノートPCの内蔵グラフィックでも動く重さ
   if (viewer.__tiles.maximumScreenSpaceError !== sse) viewer.__tiles.maximumScreenSpaceError = sse;
   sound.update(st, t, plan, done);
   if (!look.drag && now - look.idle > 2500) { const k = Math.exp(-dt * 1.2); look.yaw *= k; look.pitch *= k; }
@@ -350,13 +351,13 @@ function blocked(st, lat, ds) {
 function avoidStep(st, now, dt) {
   avoid.off += (avoid.target - avoid.off) * Math.min(1, dt * 0.5);
   if (now < avoid.next || window.__noAvoid) return;
-  avoid.next = now + 400;
+  avoid.next = now + 700;
   if (st.lift < 0.5 || plan.cruise > 600) { if (st.lift < 0.5) avoid.target = 0; return; }
-  const DS = [80, 160, 240, 330, 420];
+  const DS = [120, 260, 400];
   if (blocked(st, avoid.off, DS)) {
     for (const c of [70, -70, 140, -140, 210, -210]) {
       const cand = clamp(avoid.off + c, -260, 260);
-      if (!blocked(st, cand, [120, 240, 360])) { avoid.target = cand; avoid.hold = now + 5000; return; }
+      if (!blocked(st, cand, [150, 320])) { avoid.target = cand; avoid.hold = now + 5000; return; }
     }
     return; // どちらもふさがっている：地面より下には潜らない仕組みで上を越える
   }
